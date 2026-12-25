@@ -19,7 +19,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 8
     permissions:
-      contents: read
+      # Draft releases can require push access. Never execute release assets.
+      contents: write
     outputs:
       version: ${{ steps.check.outputs.version }}
       assets: ${{ steps.check.outputs.assets }}
@@ -54,6 +55,7 @@ jobs:
             $hashes[$a.name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
             if ($a.digest -ne "sha256:$($hashes[$a.name])") { throw 'Asset digest mismatch' }
           }
+          Remove-Item Env:GH_TOKEN
           $public = 'vDFFTF6lIaqLloM+ZZfgWHyQXpnBOg0bJ+s1OOsBnhTlWhV93xd8nKNnexD9Q5XH/+1+METWg9KGaU9rjhyXyh4V26WtLP5tneZ308wX9+hqNqwdS7lYp/dgI83FI8stOaUgF6OaichKRGST6ZOuqqyvaYzHDc2VU1amsIbLZ5377Hjwo/Mpi1XmWZ4lzR+AagFoy+3GRuYMm0f9sStV54BKRajb6kzBEEWLBiQMlIN/ozVogfyeznHp7cy5Dlu3I8dlsnIZ3K/F66HA27sejt8VxVcaw00VT8o6qkBRGpHYShvD2t/zx9XMm02v8c7GBaAzSrKvZKTy5wkyRE4I2aWXFEpd5ediJpkk1cVfWcgazea3wh0wGK3x/F3xAqHtJaDZy5Px9BTd7d8HSV8rM0wYBvmzZeUBjy6Vfm3Gg17lTLSq1nun1LLlvsVAhRh7Bx/vzolNJXECGrG5USNKf2AxVXql8bxDcABqzCibaK3XAA2knobNQ+okDgSJ/2ot.AQAB'.Split('.')
           $key = [Security.Cryptography.RSAParameters]::new()
           $key.Modulus = [Convert]::FromBase64String($public[0])
@@ -67,12 +69,13 @@ jobs:
           $file = Get-Item -LiteralPath $exe
           if ($file.VersionInfo.ProductName -cne 'Windows Auto Updater' -or [Reflection.AssemblyName]::GetAssemblyName($file.FullName).Version.ToString() -cne "$version.0") { throw 'Unexpected product or version' }
           $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+          $trusted = $sig.Status -eq 'Valid' -and $sig.SignatureType -eq 'Authenticode' -and $null -ne $sig.TimeStamperCertificate
           if ($test) {
-            if ($sig.Status -ne 'NotSigned' -or $hashes[$exe] -ne '0136F39269F4BB94E17139D60C10295B3349DEFF3790B322D4CC145BE57F2C14') { throw 'Historical fixture changed' }
+            if ($trusted -or $sig.Status -ne 'NotSigned' -or $hashes[$exe] -ne '0136F39269F4BB94E17139D60C10295B3349DEFF3790B322D4CC145BE57F2C14') { throw 'Historical fixture changed' }
             Write-Host 'Verified the original signed manifest. The unsigned 3.1.8 installer is ineligible for automatic publication.'
             exit 0
           }
-          if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or !$sig.TimeStamperCertificate) { throw 'Trusted timestamped Authenticode signature required' }
+          if (!$trusted) { throw 'Trusted timestamped Authenticode signature required' }
           "version=$version" >> $env:GITHUB_OUTPUT
           "assets=$(($r.assets | Sort-Object id | ForEach-Object {"$($_.id):$($_.name):$($_.digest)"}) -join ',')" >> $env:GITHUB_OUTPUT
   publish:
