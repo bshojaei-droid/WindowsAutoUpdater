@@ -1,0 +1,102 @@
+name: Signed Windows release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/signed-release.yml']
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: 'Numeric ID of the signed draft. Leave empty to test the verifier.'
+        required: false
+        type: string
+permissions: {}
+concurrency:
+  group: windows-stable-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'bshojaei-droid/WindowsAutoUpdater' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      assets: ${{ steps.check.outputs.assets }}
+    steps:
+      - name: Verify the pinned manifest, installer and Windows trust
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ID: ${{ inputs.release_id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $test = [string]::IsNullOrWhiteSpace($env:INPUT_ID)
+          if ($test) {
+            $r = gh api "$repo/releases/tags/v3.1.8" | ConvertFrom-Json
+          } else {
+            if ($env:INPUT_ID -notmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid release ID' }
+            $r = gh api "$repo/releases/$env:INPUT_ID" | ConvertFrom-Json
+            if (!$r.draft -or $r.prerelease -or $r.target_commitish -cne 'main') { throw 'Expected a main branch stable draft' }
+          }
+          if ($r.tag_name -cnotmatch '^v([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})$') { throw 'Invalid tag' }
+          $version = $Matches[1]
+          $exe = "WindowsAutoUpdater-$version.exe"
+          if ($r.assets.Count -ne 2 -or $r.assets.name -cnotcontains $exe -or $r.assets.name -cnotcontains 'latest.wau') { throw 'Unexpected release contents' }
+          $hashes = @{}
+          foreach ($a in $r.assets) {
+            if ($a.state -ne 'uploaded' -or $a.size -lt 1 -or $a.size -gt 64MB -or ($a.name -eq 'latest.wau' -and $a.size -gt 4096)) { throw 'Bad asset' }
+            $path = Join-Path $PWD $a.name
+            Invoke-WebRequest -Headers @{Authorization="Bearer $env:GH_TOKEN";Accept='application/octet-stream'} -Uri "$env:GITHUB_API_URL/$repo/releases/assets/$($a.id)" -OutFile $path
+            $hashes[$a.name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            if ($a.digest -ne "sha256:$($hashes[$a.name])") { throw 'Asset digest mismatch' }
+          }
+          $public = 'vDFFTF6lIaqLloM+ZZfgWHyQXpnBOg0bJ+s1OOsBnhTlWhV93xd8nKNnexD9Q5XH/+1+METWg9KGaU9rjhyXyh4V26WtLP5tneZ308wX9+hqNqwdS7lYp/dgI83FI8stOaUgF6OaichKRGST6ZOuqqyvaYzHDc2VU1amsIbLZ5377Hjwo/Mpi1XmWZ4lzR+AagFoy+3GRuYMm0f9sStV54BKRajb6kzBEEWLBiQMlIN/ozVogfyeznHp7cy5Dlu3I8dlsnIZ3K/F66HA27sejt8VxVcaw00VT8o6qkBRGpHYShvD2t/zx9XMm02v8c7GBaAzSrKvZKTy5wkyRE4I2aWXFEpd5ediJpkk1cVfWcgazea3wh0wGK3x/F3xAqHtJaDZy5Px9BTd7d8HSV8rM0wYBvmzZeUBjy6Vfm3Gg17lTLSq1nun1LLlvsVAhRh7Bx/vzolNJXECGrG5USNKf2AxVXql8bxDcABqzCibaK3XAA2knobNQ+okDgSJ/2ot.AQAB'.Split('.')
+          $key = [Security.Cryptography.RSAParameters]::new()
+          $key.Modulus = [Convert]::FromBase64String($public[0])
+          $key.Exponent = [Convert]::FromBase64String($public[1])
+          $rsa = [Security.Cryptography.RSA]::Create()
+          $rsa.ImportParameters($key)
+          $parts = [IO.File]::ReadAllText((Resolve-Path latest.wau).Path).Split('|')
+          $message = "WindowsAutoUpdater/stable/1|$version|$((Get-Item $exe).Length)|$($hashes[$exe])"
+          if ($parts.Length -ne 5 -or ($parts[0..3] -join '|') -cne $message) { throw 'Manifest mismatch' }
+          if (!$rsa.VerifyData([Text.Encoding]::ASCII.GetBytes($message),[Convert]::FromBase64String($parts[4]),[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Publisher signature rejected' }
+          $file = Get-Item -LiteralPath $exe
+          if ($file.VersionInfo.ProductName -cne 'Windows Auto Updater' -or [Reflection.AssemblyName]::GetAssemblyName($file.FullName).Version.ToString() -cne "$version.0") { throw 'Unexpected product or version' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+          if ($test) {
+            if ($sig.Status -ne 'NotSigned' -or $hashes[$exe] -ne '0136F39269F4BB94E17139D60C10295B3349DEFF3790B322D4CC145BE57F2C14') { throw 'Historical fixture changed' }
+            Write-Host 'Verified the original signed manifest. The unsigned 3.1.8 installer is ineligible for automatic publication.'
+            exit 0
+          }
+          if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or !$sig.TimeStamperCertificate) { throw 'Trusted timestamped Authenticode signature required' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "assets=$(($r.assets | Sort-Object id | ForEach-Object {"$($_.id):$($_.name):$($_.digest)"}) -join ',')" >> $env:GITHUB_OUTPUT
+  publish:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && needs.verify.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish only the verified draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ID: ${{ inputs.release_id }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          ASSETS: ${{ needs.verify.outputs.assets }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $api = "repos/$env:GITHUB_REPOSITORY/releases"
+          $latest = gh api "$api/latest" | ConvertFrom-Json
+          if ([version]$env:VERSION -le [version]$latest.tag_name.TrimStart('v')) { throw 'Version must increase' }
+          $draft = gh api "$api/$env:INPUT_ID" | ConvertFrom-Json
+          $assets = ($draft.assets | Sort-Object id | ForEach-Object {"$($_.id):$($_.name):$($_.digest)"}) -join ','
+          if (!$draft.draft -or $draft.prerelease -or $draft.target_commitish -cne 'main' -or $draft.tag_name -cne "v$env:VERSION" -or $assets -cne $env:ASSETS) { throw 'Draft changed during verification' }
+          gh api --method PATCH "$api/$env:INPUT_ID" -F draft=false -f make_latest=true --jq .html_url
